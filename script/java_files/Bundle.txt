@@ -1,0 +1,1838 @@
+import java.io.BufferedReader;
+import java.io.BufferedWriter;
+import java.io.File;
+import java.io.FileReader;
+import java.io.FileWriter;
+import java.io.IOException;
+import java.lang.reflect.Field;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.Deque;
+import java.util.Iterator;
+import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+
+public class Bundle { //5b38e604  first state hash
+
+    public static void main(String[] args) {
+        
+        String gamesInputDir = "/kaggle/input/chess-dataset-6-5-million-games/AlphaChess/data/processed/games";
+        String legalGamesDir = "/kaggle/working/games_no_illegal";
+        String gamesStateDir = "/kaggle/working/game_states";
+        String progressFilePath = "/kaggle/working/progress.csv";
+        
+        removeIllegalGames(gamesInputDir, legalGamesDir);
+        //saveGameStates(legalGamesDir, gamesStateDir, progressFilePath);
+        
+    }
+    
+    static long startTime ;
+    static long endTime ;
+    
+    static volatile int lastFileIndex = 0;
+    static volatile int lastLineIndex = 0;
+    static volatile int lastMoveIndex = 0;
+    private static Object lock = new Object();
+
+    private static AtomicBoolean consuming = new AtomicBoolean(false);
+    
+    public static void saveGameStates(String gamesDir, String gamesStateDir, String progressFilePath) {
+        startTime = System.currentTimeMillis();
+
+        File file = new File(gamesStateDir);
+        if (!file.exists()) {
+            file.mkdir();
+        }
+
+        ExecutorService executor = Executors.newFixedThreadPool(3); 
+
+        String[] headings  = { "stateHashHex", "turnWhite", "turnBlack", "movesMap", "promotionsMap", "boardState", "enPassent", "wL", "wR", "bL", "bR", "inputLayer" };
+        String[] dataTypes = { "string", "bool", "bool", "treemap", "treemap", "int[][]", "string", "bool", "bool", "bool", "bool", "string" };
+        
+        final GameStateDataFrame cacheDF = new GameStateDataFrame(headings, dataTypes );
+
+        Row lastProgress = new DataFrame(progressFilePath, new String[] {"int", "int", "int"}).lastRow();
+
+        lastFileIndex = (int) lastProgress.column("file_number");
+        lastLineIndex = (int) lastProgress.column("index");
+        lastMoveIndex = (int) lastProgress.column("move_number");
+
+        File gamesDirFile = new File(gamesDir);
+
+        int MAX_SIZE = 30;
+
+        Runnable consumerTask = () -> {
+            while (true) {
+                
+                synchronized (lock) {
+                    while (!consuming.get()) {
+                        try {
+                            lock.wait(); 
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        }
+                    }
+                }
+
+                while (consuming.get()) {
+                    int[] indexes = cacheDF.getNextInterval();
+                    synchronized (lock) {
+                        
+                        if (indexes == null && consuming.get() ) {
+                            System.out.println("consumed all, size: " + cacheDF.length());
+                            consuming.set(false);
+                            lock.notifyAll();
+                            break;
+                        }
+                    }
+                    String path = saveLocation(gamesStateDir, (String) cacheDF.column("stateHashHex").dataRows.get(indexes[0]));
+                    cacheDF.to_csv_append(path, indexes[0], indexes[1] );
+                }
+            }
+            
+        };
+        for (int i = 0; i < 4; i++) {
+            executor.submit(consumerTask);
+        }
+
+
+        Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+            System.out.println("Shutdown hook triggered... Waiting for tasks to complete.");
+            synchronized (lock){
+                while (consuming.get()) {
+                    try {
+                        lock.wait(); 
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+
+            }
+
+            executor.shutdown();
+
+            DataFrame progressDF = new DataFrame(progressFilePath, new String[] {"int", "int", "int"});
+            progressDF.addRow(new Object[] {lastFileIndex, lastLineIndex, lastMoveIndex});
+            progressDF.to_csv_overwrite(progressFilePath);
+
+            endTime = System.currentTimeMillis();
+            System.out.println("Execution time: " + (endTime-startTime)/1000 + " s");
+        }));
+
+        for (; lastFileIndex < gamesDirFile.listFiles().length; lastFileIndex++) {
+            
+            System.out.println("FileFileFile: " + lastFileIndex);
+            
+            file = new File(gamesDir + '/' + lastFileIndex + ".csv");
+            
+            GameStateDataFrame gamesDF = new GameStateDataFrame(file.getAbsolutePath(), new String[] { "string", "string", "int", "int", "string", "string", "string", "int", "string" });
+            
+            Column movesColumn = gamesDF.column("moves");
+
+            if (!file.exists()) {
+                System.out.println(file.getAbsolutePath() + " : does not exist");
+                continue;
+            }
+
+            for (; lastLineIndex < gamesDF.length(); lastLineIndex++) {
+                
+                String moves = (String) movesColumn.dataRows.get(lastLineIndex);
+                ChessSimulator chessSimulator = new ChessSimulator(moves);
+                
+                List<ChessSimulator> chessStateList = chessSimulator.getGameStateList();
+                
+                for (; lastMoveIndex < chessStateList.size(); lastMoveIndex++ ) {
+                    GameState gameStateRow = new GameState(chessStateList.get(lastMoveIndex));
+                    int index = Collections.binarySearch(
+                        (List<String>) (List<?>) cacheDF.column("stateHashHex").dataRows, 
+                        gameStateRow.stateHashHex, 
+                        new HexStringComparator()
+                    );
+                    
+                    if (index < 0) {
+                        index = -(index + 1); // Get the insertion point
+                        cacheDF.addRow(index, gameStateRow);
+                    } else {
+                        cacheDF.updateTreeMap(index, gameStateRow);
+                    }
+                    
+                    if (cacheDF.length()%10000 == 0) {
+                        System.out.println("cacheDF rows: " + cacheDF.length());
+                    }
+                    
+
+                    if (cacheDF.length() >= MAX_SIZE) {
+                        System.out.println("cacheDF full, size: " + cacheDF.length());
+                        // System.out.println("DataFrame size in memory: " + cacheDF.calculateSize()/1000000 + " MB");
+                        
+                        synchronized (lock) {
+                            consuming.set(true);
+                            lock.notifyAll();
+                            while (consuming.get()) {
+                                try {
+                                    System.out.println("Consuming cacheDF...   it It'll take time..." );
+                                    lock.wait(); 
+                                } catch (InterruptedException e) {
+                                    Thread.currentThread().interrupt();
+                                }
+                            }
+                            cacheDF.clear();
+                        }
+                    }
+                }
+                lastMoveIndex = 0;
+            }
+            lastLineIndex = 0;
+        }
+    }
+            
+
+
+    
+    
+    public static void removeIllegalGames(String gamesDir, String saveDir) {
+        File gamesFile = new File(gamesDir);
+        int r = 0;
+        for (File file : gamesFile.listFiles()) {
+            if (file.isDirectory()) {
+                continue;
+            }
+
+            DataFrame gamesDF = new DataFrame(file.getAbsolutePath(), new String[] { "string", "string", "int", "int", "string", "string", "string", "int", "string" });
+            
+            System.out.println("Processing:...  " + file.getName());
+            
+            for (RowWithIndex rowAndIndex : gamesDF) {
+                
+                String moves = (String) rowAndIndex.row.column("moves");
+                ChessSimulator states = new ChessSimulator(moves);
+                try {
+                    for (ChessSimulator state : states) {
+                    }
+                } catch (Exception e) {
+                    r++;
+                    gamesDF.removeRow(rowAndIndex.index);
+                    gamesDF.decrementItrationIndex();
+                }
+            }
+            gamesDF.to_csv_overwrite(saveDir + "/" + file.getName());
+        }
+        System.out.println("removed: " + r);
+    }
+    
+    
+    static String saveLocation(String root, String hashHex) {
+        root += "\\" + hashHex.substring(0, 4) + ".csv";
+        File file = new File(root);
+        if (!file.exists()) {
+            try {
+                file.createNewFile();
+            } catch (IOException e) {
+                e.printStackTrace();
+            }
+        }
+        return root;
+    }
+}
+
+
+class ChessSimulator implements Iterable<ChessSimulator> {
+    
+    @Override
+    public Iterator<ChessSimulator> iterator() {
+        return new Iterator<ChessSimulator>() {
+
+            @Override
+            public boolean hasNext() {
+                return moveIndex < moves.length;
+            }
+
+            @Override
+            public ChessSimulator next() {
+                currMove = moves[ChessSimulator.this.moveIndex++];
+                return simulateMove();
+            }
+        };
+    }
+    
+    public int[][] board = {
+        { 1, 2, 3, 4, 5, 3, 2, 1},
+        { 0, 0, 0, 0, 0, 0, 0, 0},
+        { 9, 9, 9, 9, 9, 9, 9, 9},
+        { 9, 9, 9, 9, 9, 9, 9, 9},
+        { 9, 9, 9, 9, 9, 9, 9, 9},
+        { 9, 9, 9, 9, 9, 9, 9, 9},
+        {10,10,10,10,10,10,10,10},
+        {11,12,13,14,15,13,12,11},
+    };
+    public boolean whiteTurn = true;
+    public int promotion = 9;
+    public String enPassant = "";
+    public String fromPosition = null;
+    public String toPosition = null;
+    
+    public boolean castelWhiteLeft = false;
+    public boolean castelWhiteRight = false;
+    public boolean castelBlackLeft = false;
+    public boolean castelBlackRight = false;
+    public String currMove;
+    public int moveIndex = 0;
+    
+    
+    private int[][] tempBoard = {
+        { 1, 2, 3, 4, 5, 3, 2, 1},
+        { 0, 0, 0, 0, 0, 0, 0, 0},
+        { 9, 9, 9, 9, 9, 9, 9, 9},
+        { 9, 9, 9, 9, 9, 9, 9, 9},
+        { 9, 9, 9, 9, 9, 9, 9, 9},
+        { 9, 9, 9, 9, 9, 9, 9, 9},
+        {10,10,10,10,10,10,10,10},
+        {11,12,13,14,15,13,12,11},
+    };
+    private int fromPiece = 9;
+    private int fromRank = -1;
+    private int fromFile = -1;
+    private List<Integer> ranks = new ArrayList<>();
+    private List<Integer> files = new ArrayList<>();
+    private List<int[]> fromPositions = new ArrayList<>();
+    
+    private static Map<Character, Integer> dic = Map.of('R', 1, 'N', 2, 'B', 3, 'Q', 4, 'K', 5);    
+
+    private String blackKingPosition = "e8";
+    private String whiteKingPosition = "e1";
+    
+    private boolean castelWhiteLeftMovement = false;
+    private boolean castelWhiteRightMovement = false;
+    private boolean castelBlackLeftMovement = false;
+    private boolean castelBlackRightMovement = false;
+    
+    private String[] moves;
+
+    public ChessSimulator() {}
+    
+    public ChessSimulator(String moves) {
+        this.moves = moves.split(" ");
+    }
+
+    public List<ChessSimulator> getGameStateList(){
+        List<ChessSimulator> gameStates = new ArrayList<>();
+        while (moveIndex < moves.length) {
+            currMove = moves[moveIndex++];
+            gameStates.add(simulateMove());
+            
+        }
+        return gameStates;
+    }
+
+    private ChessSimulator simulateMove() {
+        ChessSimulator previousGameState = this.snapShotOfPublicFields();
+        promotion = 9;
+        fromPosition = null;
+        toPosition = null;
+        fromRank = -1;
+        fromFile = -1;
+
+        if (currMove.startsWith("O")) {
+            fromPosition = whiteTurn ? "e1" : "e8";
+            fromPiece = whiteTurn ? 15 : 5;
+            if (currMove.startsWith("O-O-O")) {
+                toPosition = whiteTurn ? "c1" : "c8";
+
+            } else if (currMove.startsWith("O-O")) {
+                toPosition = whiteTurn ? "g1" : "g8";
+            }
+            if (currMove.startsWith("O-O-O")) {
+                putPieceAt(9, whiteTurn ? "a1" : "a8");
+                putPieceAt(whiteTurn ? 11 : 1, whiteTurn ? "d1" : "d8");
+
+            } else if (currMove.startsWith("O-O")) {
+                putPieceAt(9, whiteTurn ? "h1" : "h8");
+                putPieceAt(whiteTurn ? 11 : 1, whiteTurn ? "f1" : "f8");
+            }
+            updateBoard(fromPosition, toPosition, promotion, board);
+            updateCastelConditions(fromPosition);
+            whiteTurn = !whiteTurn;
+            enPassant = "";
+
+            previousGameState.currMove = currMove;
+            previousGameState.fromPosition = fromPosition;
+            previousGameState.toPosition = toPosition;
+            previousGameState.promotion = promotion;
+
+            return previousGameState;
+        }
+
+        int i = currMove.indexOf('=');
+        if (i != -1) {
+            promotion = dic.get(currMove.charAt(i + 1));
+            promotion += whiteTurn ? 10 : 0;
+            // move = move.substring(0, i);
+        }
+        i = 0;
+        if (Character.isUpperCase(currMove.charAt(i))) {
+            fromPiece = dic.get(currMove.charAt(i));
+            i++;
+        } else {
+            fromPiece = 0;
+        }
+        fromPiece += whiteTurn ? 10 : 0;
+
+        i += currMove.charAt(i) == 'x' ? 1 : 0;
+        
+        if (Character.isDigit(currMove.charAt(i)) ||( Character.isLetter(currMove.charAt(i)) && !Character.isDigit(currMove.charAt(i+1)))) {
+            if (Character.isDigit(currMove.charAt(i))) {
+                fromRank = 8 - Character.getNumericValue(currMove.charAt(i));
+            } else {
+                fromFile = currMove.charAt(i) - 'a';
+            }
+            i++;
+        }
+        
+        i += currMove.charAt(i) == 'x' ? 1 : 0;
+
+        toPosition = currMove.substring(i, i + 2);
+
+        ranks = fromRank == -1 ? List.of(0, 1, 2, 3, 4, 5, 6, 7) : List.of(fromRank);
+        files = fromFile == -1 ? List.of(0, 1, 2, 3, 4, 5, 6, 7) : List.of(fromFile);
+
+        fromPositions = new ArrayList<>();
+        
+        for (int r : ranks) {
+            for (int f : files) {
+                if (board[r][f] == fromPiece) {
+                    fromPositions.add(new int[]{r, f});
+                }
+            }
+        }
+
+
+        if (fromPositions.size() == 1) {
+            fromPosition = indexToNotation(fromPositions.get(0));
+        } else {
+            deepCopyBoardToTempBoard();
+            for (int[] pos : fromPositions) {
+                if (validMoves(pos[0], pos[1]).contains(toPosition)) {
+                    fromPosition = indexToNotation(pos);
+                    updateBoard(fromPosition, toPosition, 9, tempBoard);
+                    if (notCheck(new String[]{whiteKingPosition, blackKingPosition}, whiteTurn ? 15 : 5, tempBoard)) {
+                        updateBoard(toPosition, fromPosition, 9, tempBoard);
+                        break;
+                    }
+                    updateBoard(toPosition, fromPosition, 9, tempBoard);
+                }
+            }
+        }
+        updateBoard(fromPosition, toPosition, promotion, board);
+        updateCastelConditions(fromPosition);
+
+        if (fromPiece%10 == 0 && Math.abs(notationToIndex(toPosition)[0] - notationToIndex(fromPosition)[0]) == 2) {
+            enPassant = indexToNotation(new int[]{(notationToIndex(fromPosition)[0] + (whiteTurn ? -1 : 1)), notationToIndex(fromPosition)[1]});
+        } else {
+            enPassant = "";
+        }
+        
+        whiteTurn = !whiteTurn;
+
+        previousGameState.currMove = currMove;
+        previousGameState.fromPosition = fromPosition;
+        previousGameState.toPosition = toPosition;
+        previousGameState.promotion = promotion;
+
+        return previousGameState;
+    }
+
+    public ChessSimulator snapShotOfPublicFields() {
+        ChessSimulator copy = new ChessSimulator();
+    
+        // Deep copy the board
+        copy.board = new int[board.length][];
+        for (int i = 0; i < board.length; i++) {
+            copy.board[i] = board[i].clone();
+        }
+    
+        // Copy basic fields
+        copy.currMove = this.currMove;
+        copy.moveIndex = this.moveIndex;
+        copy.whiteTurn = this.whiteTurn;
+        copy.promotion = this.promotion;
+        // copy.fromPiece = this.fromPiece;
+        copy.enPassant = this.enPassant;
+        copy.fromPosition = this.fromPosition;
+        copy.toPosition = this.toPosition;
+    
+        copy.castelWhiteLeft = this.castelWhiteLeft;
+        copy.castelWhiteRight = this.castelWhiteRight;
+        copy.castelBlackLeft = this.castelBlackLeft;
+        copy.castelBlackRight = this.castelBlackRight;
+    
+        return copy;
+    }
+    
+    public void printBoard(int n, int[][] board, String enPassant, boolean castelWhiteLeft, boolean castelWhiteRight, boolean castelBlackLeft, boolean castelBlackRight, boolean whiteTurn, String move, String fromPosition, String toPosition, int promotion) {
+        System.out.println();
+        int r = 8;
+        for (int[] row : board) {
+            System.out.print(r + " ");
+            r -= 1;
+            for (int cell : row) {
+                System.out.print(" ".repeat(3 - String.valueOf(cell).length()) + cell + ",");
+            }
+            System.out.println();
+        }
+        System.out.println("    a   b   c   d   e   f   g   h");
+        System.out.println("en_passant: " + enPassant + " ".repeat(4 - String.valueOf(enPassant).length()) + " wL: " + (castelWhiteLeft ? "T" : "F") + " wR: " + (castelWhiteRight ? "T" : "F") + " bL: " + (castelBlackLeft ? "T" : "F") + " bR: " + (castelBlackRight ? "T" : "F") + " turn: " + (whiteTurn ? "W" : "B"));
+        System.out.println(n + ". " + move + " ".repeat(5 - move.length()) + fromPosition + " ".repeat(5 - fromPosition.length()) + toPosition + " ".repeat(5 - toPosition.length()) + promotion + " ".repeat(2 - String.valueOf(promotion).length()));
+    }
+
+    private void deepCopyBoardToTempBoard() {
+        for (int r = 0; r < 8; r++) {
+            for (int f = 0; f < 8; f++) {
+                tempBoard[r][f] = board[r][f];
+            }
+        }
+    }
+
+    private void putPieceAt( int piece, String position) {
+        int[] index = notationToIndex(position);
+        board[index[0]][index[1]] = piece;
+    }
+    
+    private void updateCastelConditions(String fromPosition) {
+        if (fromPosition.equals("e8")) {  // Black King
+            castelBlackRightMovement = true;
+            castelBlackLeftMovement = true;
+        } else if (fromPosition.equals("e1")) {  // White King
+            castelWhiteRightMovement = true;
+            castelWhiteLeftMovement = true;
+        } else if (fromPosition.equals("a8")) {  // Black's left rook
+            castelBlackLeftMovement = true;
+        } else if (fromPosition.equals("h8")) {  // Black's right rook
+            castelBlackRightMovement = true;
+        } else if (fromPosition.equals("a1")) {  // White's left rook
+            castelWhiteLeftMovement = true;
+        } else if (fromPosition.equals("h1")) {  // White's right rook
+            castelWhiteRightMovement = true;
+        }
+
+        castelWhiteLeft  = !castelWhiteLeftMovement  && emptyCells(new String[]{"b1", "c1", "d1"}) && notCheck(new String[]{"c1", "d1", "e1"}, 11, board);
+        castelWhiteRight = !castelWhiteRightMovement && emptyCells(new String[]{"f1", "g1"}) && notCheck(new String[]{"e1", "f1", "g1"}, 11, board);
+        castelBlackLeft  = !castelBlackLeftMovement  && emptyCells(new String[]{"b8", "c8", "d8"}) && notCheck(new String[]{"c8", "d8", "e8"}, 1, board);
+        castelBlackRight = !castelBlackRightMovement && emptyCells(new String[]{"f8", "g8"}) && notCheck(new String[]{"e8", "f8", "g8"}, 1, board);
+    }
+    
+    private void updateBoard(String fromPosition, String toPosition, int promotion, int[][] board) {
+        putPieceAt(promotion==9 ? fromPiece : promotion, toPosition);
+        putPieceAt(9, fromPosition);
+
+        if (enPassant.equals(toPosition) && fromPiece % 10 == 0) {
+            putPieceAt(9, indexToNotation(new int[]{8 - Character.getNumericValue(enPassant.charAt(1))+(whiteTurn ? 1: -1), enPassant.charAt(0) - 'a'}));
+        }
+
+        if (fromPiece == 15) {
+            whiteKingPosition = toPosition;
+        } else if (fromPiece == 5) {
+            blackKingPosition = toPosition;
+        }
+    }
+
+    private boolean notCheck(String[] positions, int piece, int[][] board) {
+        for (int r = 0; r < 8; r++) {
+            for (int f = 0; f < 8; f++) {
+                if (opponent(r, f, piece) && containsAnySubstring(positions, validMoves(r, f))) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    private boolean containsAnySubstring(String[] positions, List<String> moves) {
+        for (String position : positions) {
+            if (moves.contains(position)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private List<String> validMoves(int r, int f) {
+        List<String> moves = new ArrayList<>();
+        int piece = board[r][f];
+        if (piece == 0) { // black pawn
+            if (inside(r + 1, f) && empty(r + 1, f)) {
+                moves.add(indexToNotation(new int[]{r + 1, f}));
+                if (r == 1 && empty(r + 2, f)) {
+                    moves.add(indexToNotation(new int[]{r + 2, f}));
+                }
+            }
+            if (inside(r + 1, f - 1) && (opponent(r + 1, f - 1, piece) || enPassant.equals(indexToNotation(new int[]{r + 1, f - 1})))) {
+                moves.add(indexToNotation(new int[]{r + 1, f - 1}));
+            }
+            if (inside(r + 1, f + 1) && (opponent(r + 1, f + 1, piece) || enPassant.equals(indexToNotation(new int[]{r + 1, f + 1})))) {
+                moves.add(indexToNotation(new int[]{r + 1, f + 1}));
+            }
+        } else if (piece == 10) { // white pawn
+            if (inside(r - 1, f) && empty(r - 1, f)) {
+                moves.add(indexToNotation(new int[]{r - 1, f}));
+                if (r == 6 && empty(r - 2, f)) {
+                    moves.add(indexToNotation(new int[]{r - 2, f}));
+                }
+            }
+            if (inside(r - 1, f - 1) && (opponent(r - 1, f - 1, piece) || enPassant.equals(indexToNotation(new int[]{r - 1, f - 1})))) {
+                moves.add(indexToNotation(new int[]{r - 1, f - 1}));
+            }
+            if (inside(r - 1, f + 1) && (opponent(r - 1, f + 1, piece) || enPassant.equals(indexToNotation(new int[]{r - 1, f + 1})))) {
+                moves.add(indexToNotation(new int[]{r - 1, f + 1}));
+            }
+        } else if (piece % 10 == 1) { // rook
+            for (int[] direction : new int[][]{{1, 0}, {-1, 0}, {0, 1}, {0, -1}}) {
+                for (int i = 1; i < 8; i++) {
+                    int newR = r + i * direction[0];
+                    int newF = f + i * direction[1];
+                    if (!inside(newR, newF)) {
+                        break;
+                    } else if (empty(newR, newF)) {
+                        moves.add(indexToNotation(new int[]{newR, newF}));
+                    } else if (opponent(newR, newF, piece)) {
+                        moves.add(indexToNotation(new int[]{newR, newF}));
+                        break;
+                    } else {
+                        break;
+                    }
+                }
+            }
+        } else if (piece % 10 == 2) { // knight
+            for (int[] direction : new int[][]{{1, 2}, {1, -2}, {-1, 2}, {-1, -2}, {2, 1}, {2, -1}, {-2, 1}, {-2, -1}}) {
+                int newR = r + direction[0];
+                int newF = f + direction[1];
+                if (inside(newR, newF) && !sameTeam(newR, newF, piece)) {
+                    moves.add(indexToNotation(new int[]{newR, newF}));
+                }
+            }
+        } else if (piece % 10 == 3) { // bishop
+            for (int[] direction : new int[][]{{1, 1}, {-1, 1}, {1, -1}, {-1, -1}}) {
+                for (int i = 1; i < 8; i++) {
+                    int newR = r + i * direction[0];
+                    int newF = f + i * direction[1];
+                    if (!inside(newR, newF)) {
+                        break;
+                    } else if (empty(newR, newF)) {
+                        moves.add(indexToNotation(new int[]{newR, newF}));
+                    } else if (opponent(newR, newF, piece)) {
+                        moves.add(indexToNotation(new int[]{newR, newF}));
+                        break;
+                    } else {
+                        break;
+                    }
+                }
+            }
+        } else if (piece % 10 == 4) { // queen
+            for (int[] direction : new int[][]{{1, 0}, {-1, 0}, {0, 1}, {0, -1}, {1, 1}, {-1, 1}, {1, -1}, {-1, -1}}) {
+                for (int i = 1; i < 8; i++) {
+                    int newR = r + i * direction[0];
+                    int newF = f + i * direction[1];
+                    if (!inside(newR, newF)) {
+                        break;
+                    } else if (empty(newR, newF)) {
+                        moves.add(indexToNotation(new int[]{newR, newF}));
+                    } else if (opponent(newR, newF, piece)) {
+                        moves.add(indexToNotation(new int[]{newR, newF}));
+                        break;
+                    } else {
+                        break;
+                    }
+                }
+            }
+        } else if (piece % 10 == 5) { // king
+            for (int[] direction : new int[][]{{1, 0}, {-1, 0}, {0, 1}, {0, -1}, {1, 1}, {-1, 1}, {1, -1}, {-1, -1}}) {
+                int newR = r + direction[0];
+                int newF = f + direction[1];
+                if (inside(newR, newF) && !sameTeam(newR, newF, piece)) {
+                    moves.add(indexToNotation(new int[]{newR, newF}));
+                }
+            }
+        }
+        return moves;
+    }
+
+    private boolean inside(int r, int f) {
+        return r >= 0 && r < 8 && f >= 0 && f < 8;
+    }
+
+    private boolean empty(int r, int f) {
+        return board[r][f] == 9;
+    }
+
+    private boolean opponent(int r, int f, int piece) {
+        return board[r][f] != 9 && (board[r][f] < 10) != (piece < 10);
+    }
+
+    private boolean sameTeam(int r, int f, int piece) {
+        return board[r][f] != 9 && (board[r][f] < 10) == (piece < 10);
+    }
+
+    private int pieceAt(String position) {
+        int[] index = notationToIndex(position);
+        return board[index[0]][index[1]];
+    }
+    
+    private boolean emptyCells(String[] positions) {
+        for (String position : positions) {
+            if (pieceAt(position) != 9) {
+                return false;
+            }
+        }
+        return true;
+    }
+    
+    private int[] notationToIndex(String notation) {
+        if (notation == null) {
+            throw new IllegalArgumentException("position is null at " + (moveIndex+1) + " " + moves[moveIndex] + "  moves: " + Arrays.toString(moves));
+        }
+        int[] index = new int[2];
+        index[0] = 8 - Character.getNumericValue(notation.charAt(1));
+        index[1] = notation.charAt(0) - 'a';
+        return index;
+    }
+
+    private String indexToNotation(int[] index) {
+        char file = (char) ('a' + index[1]);
+        int rank = 8 - index[0];
+        return "" + file + rank;
+    }
+}
+
+class Column {
+    String heading;
+    String dataType;
+    List<Object> dataRows = new ArrayList<Object>();
+
+    Column(){};
+
+    Column(String heading) {
+        this.heading = heading;
+    }
+    Column(String heading, String dataType, Object data) {
+        this.heading = heading;
+        this.dataType = dataType;
+        this.dataRows = arrayListOfType(dataType);
+        this.dataRows.add(data);
+    }
+    Column(String heading, String dataType) {
+        this.heading = heading;
+        this.dataType = dataType;
+        this.dataRows = arrayListOfType(dataType);
+    }
+    Column(String heading, Object object) {
+        this.heading = heading;
+        this.dataType = object.getClass().getSimpleName();
+        this.dataRows = arrayListOfType(object.getClass().getSimpleName());
+        this.dataRows.add(object);
+    }
+
+    public void addData(Object data) {
+        this.dataRows.add(data);
+    }
+
+    public void addData(int index, Object data) {
+        this.dataRows.add(index, data);
+    }
+
+    static ArrayList arrayListOfType(String type) {
+        switch (type.toLowerCase()) {
+            case "int":
+                return new ArrayList<Integer>();
+            case "integer":
+                return new ArrayList<Integer>();
+            case "[[i":
+                return new ArrayList<int[][]>();
+            case "int[][]":
+                return new ArrayList<int[][]>();
+            case "float":
+                return new ArrayList<Float>();
+            case "string":
+                return new ArrayList<String>();
+            case "boolean":
+                return new ArrayList<Boolean>();
+            case "bool":
+                return new ArrayList<Boolean>();
+            case "treemap":
+                return new ArrayList<CustomTreeMap>();
+            case "customtreemap":
+                return new ArrayList<CustomTreeMap>();
+            default:
+                throw new IllegalArgumentException("Invalid data type");
+        }
+    }
+
+
+    public long calculateSize() {
+        long size = 0;
+
+        size += Agent.getObjectSize(this);
+
+        size += Agent.getObjectSize(this.heading);
+        size += Agent.getObjectSize(this.dataType);
+
+        for (Object data : this.dataRows) {
+            if (data instanceof TreeMap) {
+                size += calculateTreeMapSize((TreeMap<?, ?>) data);
+            } else if (data instanceof int[][]) {
+                size += calculate2DArraySize((int[][]) data);
+            } else {
+                size += Agent.getObjectSize(data); // For other objects
+            }
+        }
+
+        return size;
+    }
+
+    private long calculateTreeMapSize(TreeMap<?, ?> treeMap) {
+        long size = Agent.getObjectSize(treeMap); // Shallow size of the TreeMap
+
+        for (Map.Entry<?, ?> entry : treeMap.entrySet()) {
+            size += Agent.getObjectSize(entry); // Shallow size of the entry
+            size += Agent.getObjectSize(entry.getKey()); // Size of the key
+            size += Agent.getObjectSize(entry.getValue()); // Size of the value
+        }
+
+        return size;
+    }
+
+    private long calculate2DArraySize(int[][] array) {
+        long size = Agent.getObjectSize(array); // Shallow size of the outer array
+    
+        for (int[] innerArray : array) {
+            size += Agent.getObjectSize(innerArray); // Shallow size of each inner array
+        }
+    
+        return size;
+    }
+}
+
+
+class CustomTreeMap extends TreeMap<Integer, Integer> {
+    @Override
+    public String toString() {
+        StringBuilder sb = new StringBuilder();
+        sb.append("{");
+        for (Map.Entry<Integer, Integer> entry : this.entrySet()) {
+            sb.append(entry.getKey())
+              .append("=")
+              .append(entry.getValue())
+              .append("; ");
+        }
+        if (!this.isEmpty()) {
+            sb.setLength(sb.length() - 2); // Remove trailing semicolon and space
+        }
+        sb.append("}");
+        return sb.toString();
+    }
+
+    public void merge(CustomTreeMap map){
+        for (Map.Entry<Integer, Integer> entry : map.entrySet()) {
+            this.put(entry.getKey(),  (entry.getValue() + this.getOrDefault(entry.getKey(), 0)));
+        }
+
+    }    
+    
+}
+
+
+class DataFrame implements Iterable<RowWithIndex> {
+
+    
+    private int itrationIndex = 0;
+    public void decrementItrationIndex(){
+        itrationIndex--;
+    }
+    public void incrementItrationIndex(){
+        itrationIndex++;
+    }
+
+    @Override
+    public Iterator<RowWithIndex> iterator() {
+        return new Iterator<RowWithIndex>() {
+
+            @Override
+            public boolean hasNext() {
+                return itrationIndex < columns.get(0).dataRows.size();
+            }
+
+            @Override
+            public RowWithIndex next() {
+                return new RowWithIndex(new Row(DataFrame.this, itrationIndex), itrationIndex++);
+            }
+        };
+    }
+    
+    
+    List<Column> columns = new ArrayList<Column>();
+    
+    public DataFrame(String Filepath, String[] dataTypes) {
+        if( !(Filepath.endsWith(".csv")) ){
+           throw new IllegalArgumentException("Filepath should be a csv file");
+        }
+        File file = new File(Filepath);
+        if( !file.exists() ){
+            throw new IllegalArgumentException("File does not exist");
+        }
+        try (BufferedReader reader = new BufferedReader(new FileReader(file))) {
+            String line;
+            
+            if ((line = reader.readLine()) != null) {
+                String[] headings = line.split(",");
+                
+                for (int i = 0; i < headings.length; i++) {
+                    this.columns.add(new Column(headings[i], dataTypes[i]));
+                }
+            }
+
+            while ((line = reader.readLine()) != null) {
+                String[] dataPoints = line.split(",");
+                for (int i = 0; i < dataTypes.length; i++) {
+                    columns.get(i).dataRows.add(convertStringTo(dataTypes[i] ,dataPoints[i]));
+                }
+            }
+            reader.close();
+        } catch (IOException e) {
+            System.err.println("Error reading file: " + file.getName() + " - " + e.getMessage());
+        }
+    }
+
+    public DataFrame(Object object) {
+        for (Field field : object.getClass().getFields()) {
+            try {
+                this.columns.add(new Column(field.getName(), field.getType().getSimpleName(), field.get(object)));
+            } catch (IllegalAccessException e) {
+                e.printStackTrace();
+            }
+        }
+    }
+
+    public DataFrame(String[] headings, String[] dataTypes){
+        if (headings.length != dataTypes.length) {
+            throw new IllegalArgumentException("number of datatypes and headings are not equal");
+        }
+        for (int i = 0; i < dataTypes.length; i++) {
+            Column newColumn = new Column();
+            newColumn.heading = headings[i];
+            newColumn.dataType = dataTypes[i];
+            newColumn.dataRows = arrayListOfType(dataTypes[i]);
+            this.columns.add(newColumn);
+        }
+    }
+
+    public DataFrame (Row row){
+        for (int i = 0; i < row.headings.size(); i++) {
+            columns.add(new Column(row.headings.get(i), row.dataTypes.get(i), row.dataPoints.get(i)));
+        }
+    }
+
+    public long calculateSize() {
+        long size = 0;
+        
+        size += Agent.getObjectSize(this);
+
+        for (Column column : columns) {
+            size += column.calculateSize();
+        }
+
+        return size;
+    }
+
+    private static ArrayList arrayListOfType(String type) {
+        switch (type.toLowerCase()) {
+            case "int":
+                return new ArrayList<Integer>();
+            case "integer":
+                return new ArrayList<Integer>();
+            case "[[i":
+                return new ArrayList<int[][]>();
+            case "int[][]":
+                return new ArrayList<int[][]>();
+            case "float":
+                return new ArrayList<Float>();
+            case "string":
+                return new ArrayList<String>();
+            case "boolean":
+                return new ArrayList<Boolean>();
+            case "bool":
+                return new ArrayList<Boolean>();
+            case "treemap":
+                return new ArrayList<CustomTreeMap>();
+            case "customtreemap":
+                return new ArrayList<CustomTreeMap>();
+            default:
+                throw new IllegalArgumentException("Invalid data type");
+        }
+    }
+
+    public void append(DataFrame df) {
+        if (this.columns.size() != df.columns.size()) {
+            throw new IllegalArgumentException("DataFrames have different number of columns");
+        }
+
+        for (int i = 0; i < this.columns.size(); i++) {
+            if (!this.columns.get(i).dataType.equals(df.columns.get(i).dataType)) {
+                throw new IllegalArgumentException("DataFrames have different data types at column " + i);
+            }
+        }
+
+        for (RowWithIndex rowAIndex : df) {
+            addRow(rowAIndex.row);
+        }
+    }
+    
+    public static CustomTreeMap fromStringToMaps(String input) {
+        // String input = "{1=2; 2=4}";
+        CustomTreeMap treeMap = new CustomTreeMap();
+    
+        // Remove '{' and '}' from the input
+        input = input.substring(1, input.length() - 1);
+    
+        // Split entries by "; " (semicolon followed by a space)
+        String[] entries = input.split("; ");
+    
+        for (String entry : entries) {
+            // Split each entry into key and value by '='
+            String[] keyValue = entry.split("=");
+            
+            // Parse key and value as integers and add them to the map
+            Integer key = Integer.parseInt(keyValue[0].trim());
+            Integer value = Integer.parseInt(keyValue[1].trim());
+            treeMap.put(key, value);
+        }
+    
+        return treeMap;
+    }
+    
+    public static int[][] fromStringToArray(String input) {
+        // String input = "[[1 2 3] [4 5 6]]";
+
+        input = input.substring(2, input.length() - 2); // Remove '[[' and ']]'
+        
+        String[] rows = input.split("\\]\\[");
+
+        int[][] array = new int[rows.length][];
+
+        for (int i = 0; i < rows.length; i++) {
+            String[] values = rows[i].split(" ");
+            array[i] = new int[values.length];
+            for (int j = 0; j < values.length; j++) {
+                array[i][j] = Integer.parseInt(values[j]);
+            }
+        }
+
+        return array;
+    }
+    
+    public void to_csv_overwrite(String path) {
+        try {
+            File file = new File(path);
+            File parentDir = file.getParentFile();
+            if (!parentDir.exists()) {
+                parentDir.mkdirs();
+            }
+            if (!file.exists()) {
+                file.createNewFile();
+            }
+            StringBuilder sb = new StringBuilder();
+            for (Column column : columns) {
+                sb.append(column.heading + ",");
+            }
+            sb.setLength(sb.length()-1);
+            sb.append("\n");
+            
+            for (int i = 0; i < columns.get(0).dataRows.size(); i++) {
+                
+                for (Column column : columns) {
+                    
+                    if (column.dataType.equals("[[I") || column.dataType.equals("int[][]")) {
+
+                        sb.append(("["));
+                        int[][] array = (int[][]) column.dataRows.get(i);
+                        
+                        for (int[] row : array) {
+                            sb.append("[");
+                            for (int val : row) {
+                                sb.append(val + " ");
+                            }
+                            sb.append("]");
+                        }
+                        sb.append("],");
+
+                    } else {
+                        sb.append(column.dataRows.get(i).toString() + ",");
+                    }
+                }
+                sb.setLength(sb.length()-1);
+                sb.append("\n");
+            }
+            BufferedWriter writer = new BufferedWriter(new FileWriter(path));
+            writer.write(sb.toString());
+            writer.close();
+
+        } catch (IOException e) {
+            System.err.println("Error writing to file: "  + e.getMessage());
+        }
+    }
+
+    public void to_csv_append(String path) {
+        try {
+            File file = new File(path);
+            
+            if (!file.exists()) {
+                file.createNewFile();
+                to_csv_overwrite(path);
+                return;
+            }
+    
+            BufferedReader reader = new BufferedReader(new FileReader(path));
+            String existingLine = reader.readLine();
+            
+            if (existingLine == null) {
+                reader.close();
+                to_csv_overwrite(path);
+                return;
+            }
+            
+            String[] headings = existingLine.split(",");
+
+            if (columns.size() != headings.length) {
+                reader.close();
+                throw new IllegalArgumentException("DataFrames have different number of columns");
+            }
+    
+            for (int i = 0; i < columns.size(); i++) {
+                if (!columns.get(i).heading.equals(headings[i])) {
+                    reader.close();
+                    throw new IllegalArgumentException("DataFrames have different headings at column " + i);
+                }
+            }
+            reader.close();
+    
+            // Append new rows to the existing file
+            BufferedWriter writer = new BufferedWriter(new FileWriter(path, true)); // Enable append mode
+            StringBuilder sb = new StringBuilder();
+
+            for (int i = 0; i < columns.get(0).dataRows.size(); i++) {
+                for (Column column : columns) {
+                    if (column.dataType.equals("[[I") || column.dataType.equals("int[][]")) {
+                        sb.append("[");
+                        int[][] array = (int[][]) column.dataRows.get(i);
+                        for (int[] row : array) {
+                            sb.append("[");
+                            for (int val : row) {
+                                sb.append(val + " ");
+                            }
+                            sb.append("]");
+                        }
+                        sb.append("],");
+                    } else {
+                        sb.append(column.dataRows.get(i).toString() + ",");
+                    }
+                }
+                sb.setLength(sb.length()-1);
+                sb.append("\n");
+            }
+            writer.write(sb.toString());
+            writer.close();
+        } catch (IOException e) {
+            System.err.println("Error writing to file: " + path + " - " + e.getMessage());
+        }
+    }
+    
+    public int length(){
+        return columns.get(0).dataRows.size();
+    }
+    
+    public void addRow(Object object) {
+        for (Column column : columns) {
+            try {
+                Object value = object.getClass().getField(column.heading).get(object);
+                column.addData(value);
+            } catch (NoSuchFieldException | IllegalAccessException e) {
+                e.printStackTrace();
+            }
+        }
+    }
+
+    public void addRow(int index, Object object) {
+        for (Column column : columns) {
+            try {
+                Object value = object.getClass().getField(column.heading).get(object);
+                column.addData(index, value);
+            } catch (NoSuchFieldException | IllegalAccessException e) {
+                e.printStackTrace();
+            }
+        }
+    }
+    
+    public void addRow(Row row) {
+        for (Column column : columns) {
+            column.dataRows.add(row.dataPoints.get(row.headings.indexOf(column.heading)));
+        }
+    }
+    
+    public void addRow(int index, Row row) {
+        for (Column column : columns) {
+            column.dataRows.add(index, row.dataPoints.get(row.headings.indexOf(column.heading)));
+        }
+    }
+    
+    public void addRow(Object[] dataObjects){
+        if (dataObjects.length != columns.size()) {
+            throw new IllegalArgumentException("Number of datapoints is not equal to number of columns");
+        }
+        for (int i = 0; i < dataObjects.length; i++) {
+            columns.get(i).dataRows.add(dataObjects[i]);
+        }
+
+    }
+
+    public void clear(){
+        for (Column column : columns) {
+            column.dataRows = arrayListOfType(column.dataType);
+        }
+
+    }
+
+    public Column column(String heading) {
+        for (Column column : columns) {
+            if (column.heading.equals(heading)) {
+                return column;
+            }
+        }
+        throw new IllegalArgumentException("Column not found");
+    }
+
+    public int columnIndex(String heading) {
+        for (int i = 0; i < columns.size(); i++) {
+            if (columns.get(i).heading.equals(heading)) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    static Object convertStringTo(String type, String value) {
+        switch (type.toLowerCase()) {
+            case "int":
+                return Integer.parseInt(value);
+            case "integer":
+                return Integer.parseInt(value);
+            case "float":
+                return Float.parseFloat(value);
+            case "string":
+                return value;
+            case "boolean":
+                return Boolean.parseBoolean(value);
+            case "bool":
+                return Boolean.parseBoolean(value);
+            case "treemap":
+                return fromStringToMaps(value);
+            case "customtreeMap":
+                return fromStringToMaps(value);
+            case "[[i":
+                return fromStringToArray(value);
+            case "int[][]":
+                return fromStringToArray(value);
+            default:
+                throw new IllegalArgumentException("Invalid data type: " + type);
+        }
+    }
+    
+    public String head(){
+        String s = "" ;
+        for (Column column : columns) {
+            s += column.heading;
+            s += ", ";
+        } 
+        s += '\n';
+        for (Column column : columns) {
+            String heading = column.heading.toString();
+            s += String.format("%-" + heading.length() + "s", column.dataType.substring(0, Math.min(column.dataType.length(), heading.length())));
+            s += ", ";
+        } 
+        s += '\n';
+
+        for (int i = 0; i < columns.get(i).dataRows.size() && i < 5 ; i++) {
+            for (Column column : columns) {
+                String heading = column.heading.toString();
+                String data = column.dataRows.get(i).toString();
+                s += String.format("%-" + heading.length() + "s", data.substring(0, Math.min(data.length(), heading.length())));
+                s += ", ";
+            }
+            s += '\n';
+        }
+        return s;
+    }
+
+    public Row removeRow(int index){
+        Row row = new Row();
+        for (Column column : columns) {
+            row.headings.add(column.heading);
+            row.dataTypes.add(column.dataType);
+            row.dataPoints.add(column.dataRows.get(index));
+            column.dataRows.remove(index);
+        }
+        return row;
+    }
+    
+    public void removeColumn(String heading) {
+        columns.removeIf(column -> column.heading.equals(heading));
+    }
+
+    public Column addColumn(String heading, Object object) {
+        columns.add(new Column(heading, object));
+        return columns.get(columns.size() - 1);
+    }
+
+    public Row row(int index){
+        if (index < 0) throw new IllegalArgumentException("index cannot be negative");
+        if (index >= columns.get(0).dataRows.size()) throw new IllegalArgumentException("index " + index + " out of bound for datafram size " + columns.get(0).dataRows.size() );
+
+        return new Row(this, index);
+    }
+
+    public Row lastRow(){
+
+        if (this.isEmpty()) {
+            throw new IllegalStateException("Data Frame is Empty");
+        }
+        return new Row(this, columns.get(0).dataRows.size() - 1);
+    }
+
+    public boolean isEmpty(){
+        return columns.get(0).dataRows.size() == 0;
+    }
+}
+
+
+class GameState {   //5b38e604  first state hash
+
+    public final String stateHashHex;
+    private final String fromPosition;
+    private final String toPosition;
+    public final boolean turnWhite;
+    public final boolean turnBlack;
+    public CustomTreeMap movesMap;
+    public CustomTreeMap promotionsMap;
+    public final int[][] boardState;
+    public final String enPassent;
+    public final boolean wL;
+    public final boolean wR;
+    public final boolean bL;
+    public final boolean bR;
+    private final int promotion;
+    private final int moveTakenOnGrid;
+    public final String inputLayer;
+    
+    public GameState(ChessSimulator gameState) {
+
+
+        String inputLayer     = inputGameStateLayer(gameState);
+        this.stateHashHex     = hashHexFNV1a(inputLayer);
+        this.inputLayer       = inputLayer;
+        this.boardState       = gameState.board;
+        this.enPassent        = gameState.enPassant;
+        this.wL               = gameState.castelWhiteLeft;
+        this.wR               = gameState.castelWhiteRight;
+        this.bL               = gameState.castelBlackLeft;
+        this.bR               = gameState.castelBlackRight;
+        this.turnWhite        = gameState.whiteTurn;
+        this.turnBlack        = !gameState.whiteTurn;
+        this.fromPosition     = gameState.fromPosition;
+        this.toPosition       = gameState.toPosition;
+        this.moveTakenOnGrid  = moveTakenOnGrid(gameState.fromPosition, gameState.toPosition);
+        this.promotion        = gameState.promotion;
+        this.movesMap         = new CustomTreeMap();
+        this.promotionsMap    = new CustomTreeMap();
+        movesMap.put(this.moveTakenOnGrid,1);
+        promotionsMap.put(this.promotion,1);
+        // addNumber(moveTakenOnGrid(gameState.fromPosition, gameState.toPosition), movesMap);
+        // addNumber(gameState.promotion, promotionsMap);
+    }
+
+
+    public static void findFilesWithMoreThanTwoLines(String rootPath) {
+        File root = new File(rootPath);
+
+        Deque<File> stack = new ArrayDeque<File>();
+        stack.push(root);
+        
+        while (!stack.isEmpty()) {
+            File current = stack.pop();
+            if (current.isDirectory()) {
+                File[] childs = current.listFiles();
+                if (childs != null) {
+                    for (File child : childs) {
+                        stack.push(child);
+                    }
+                }
+            } else {
+                try (BufferedReader reader = new BufferedReader(new FileReader(current))) {
+                    int lineCount = 0;
+                    while (reader.readLine() != null) {
+                        lineCount++;
+                        if (lineCount > 2) {
+                            System.out.println("File: " + current.getPath() + " has more than 2 lines.");
+                            break;
+                        }
+                    }
+                } catch (IOException e) {
+                    System.err.println("Error reading file: " + current.getName() + " - " + e.getMessage());
+                }
+            }
+        }
+    }
+
+    @Override
+    public String toString() {
+        StringBuilder boardStateString = new StringBuilder();
+        boardStateString.append("[");
+        for (int[] row : boardState) {
+            boardStateString.append("[");
+            for (int cell : row) {
+                boardStateString.append(cell).append(' ');
+            }
+            boardStateString.append("]");
+        }
+        boardStateString.append("]");
+
+
+        return  
+            stateHashHex + ',' +
+            fromPosition + ',' +
+            toPosition + ',' +
+            boardStateString.toString() + ',' +
+            turnWhite + ',' +
+            turnBlack + ',' +
+            enPassent + ',' +
+            wL + ',' +
+            wR + ',' +
+            bL + ',' +
+            bR + ',' +
+            movesMap.toString() + ',' +
+            promotionsMap.toString() + ',' +
+            promotion + ',' +
+            inputLayer + ',' +
+            moveTakenOnGrid + ',' +
+            '\n'
+        ;
+    }
+
+    private String inputGameStateLayer(ChessSimulator gameState) {
+        StringBuilder inputLayer = new StringBuilder();
+        
+        inputLayer.append(inputBoardStateLayer(gameState));
+        inputLayer.append(inputCastleStateLayer(gameState));
+        inputLayer.append(inputEnpassantStateLayer(gameState));
+        inputLayer.append(inputTurnStateLayer(gameState));
+        return inputLayer.toString();
+    }
+
+    public String hashHexFNV1a (String gameState01) {
+        final int FNV_OFFSET_BASIS = 0x811C9DC5;
+        final int FNV_32_PRIME = 0x01000193;
+
+        int hash = FNV_OFFSET_BASIS;
+        for (int i = 0; i < gameState01.length(); i++) {
+            hash ^= gameState01.charAt(i);
+            hash *= FNV_32_PRIME;
+            hash &= 0xFFFFFFFF;  // Keep it within 32 bits
+        }
+        String hexString = Integer.toHexString(hash);
+    
+        // Pad the hex string with leading zeros to ensure it's exactly 8 characters
+        while (hexString.length() < 8) {
+            hexString = "0" + hexString; // Add leading zeros
+        }
+    
+        return hexString; 
+    }
+
+    public String hashHexSHA_256 (String gameState01) {
+        try {
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            
+            byte[] hash = digest.digest(gameState01.getBytes());
+    
+            StringBuilder hexString = new StringBuilder();
+            for (byte b : hash) {
+                String hex = Integer.toHexString(0xff & b);
+                if (hex.length() == 1) {
+                    hexString.append('0');
+                }
+                hexString.append(hex);
+            }
+            return hexString.toString();
+
+        } catch (NoSuchAlgorithmException e) {
+            e.printStackTrace();
+            return null;
+        }
+    }
+
+    public static StringBuilder inputBoardStateLayer(ChessSimulator gameState) {
+        int[][] board = gameState.board;
+        StringBuilder inputLayer = new StringBuilder();
+        int[] pieces = {0, 1, 2, 3, 4, 5, 10, 11, 12, 13, 14, 15};
+        
+        for (int piece : pieces) {
+            for (int[] row : board) {
+                for (int square : row) {
+                    inputLayer.append(square == piece ? 1 : 0);
+                }
+            }
+        }
+        return inputLayer;
+    }
+
+    public static StringBuilder inputEnpassantStateLayer(ChessSimulator gameState) {
+        StringBuilder inputLayer = new StringBuilder();
+        for (int i = 0; i < 16; i++) {
+            inputLayer.append('0');
+        }
+        String enpassant = gameState.enPassant;
+        if (enpassant != "") {
+            int r = 8 - Character.getNumericValue(enpassant.charAt(1));
+            int f = enpassant.charAt(0) - 'a';
+            inputLayer.setCharAt((r % 2) * 8 + f, '1');
+        }
+        return inputLayer;
+    }
+
+    public static StringBuilder inputTurnStateLayer(ChessSimulator gameState) {
+        StringBuilder inputLayer = new StringBuilder();
+        inputLayer.append(gameState.whiteTurn ? "10" : "01");
+        return inputLayer;
+    }
+
+    public static StringBuilder inputCastleStateLayer(ChessSimulator gameState) {
+        boolean wL = gameState.castelWhiteLeft; 
+        boolean wR = gameState.castelWhiteRight;
+        boolean bL = gameState.castelBlackLeft;
+        boolean bR = gameState.castelBlackRight;
+
+        StringBuilder inputLayer = new StringBuilder();
+
+        inputLayer.append(wL ? '1' : '0');
+        inputLayer.append(wR ? '1' : '0');
+        inputLayer.append(bL ? '1' : '0');
+        inputLayer.append(bR ? '1' : '0');
+
+        return inputLayer;
+    }
+
+    public static String outputLayer(ChessSimulator gameState) {
+        StringBuilder outputLayer = new StringBuilder("0".repeat(4096));
+        outputLayer.append(outputMoveTakenOnGridLayer(gameState.fromPosition, gameState.toPosition));
+        outputLayer.append(outputPromotionLayer(gameState.promotion));
+        return outputLayer.toString();
+    }
+
+    public static StringBuilder outputMoveTakenOnGridLayer(String fromSquare, String toSquare) {
+        StringBuilder moveLayer = new StringBuilder("0".repeat(4096));
+        moveLayer.setCharAt(moveTakenOnGrid(fromSquare, toSquare), '1');
+        return moveLayer;
+    }
+
+    public static int moveTakenOnGrid(String fromSquare, String toSquare) {
+        int fromIndex = (8 - Character.getNumericValue(fromSquare.charAt(1))) * 8 + (fromSquare.charAt(0) - 'a');
+        int toIndex = (8 - Character.getNumericValue(toSquare.charAt(1))) * 8 + (toSquare.charAt(0) - 'a');
+        return fromIndex * 64 + toIndex;
+    }
+
+    public static StringBuilder outputPromotionLayer(int promotion) {
+        StringBuilder outputLayer = new StringBuilder("0".repeat(9));
+        
+        List<Integer> promotionPieces = Arrays.asList(9, 1, 2, 3, 4, 11, 12, 13, 14);
+        int promotionIndex = promotionPieces.indexOf(promotion);
+        
+        outputLayer.setCharAt(promotionIndex, '1');
+        
+        return outputLayer;
+    }
+
+}
+
+class GameStateDataFrame extends DataFrame {
+
+    int beginIndex = -1;
+    int endIndex = 0;
+    
+    public GameStateDataFrame(GameState gameState) {
+        super(gameState);
+    }
+    public GameStateDataFrame(Row row) {
+        super(row);
+    }
+    public GameStateDataFrame(String path, String[] dataTypes) {
+        super(path, dataTypes);
+    }
+    public GameStateDataFrame(String[] headings, String[] dataTypes) {
+        super(headings, dataTypes);
+    }
+    
+    public CustomTreeMap incrementKeyCount(int key, CustomTreeMap map) {
+        map.put(key, map.getOrDefault(key, 0) + 1);
+        return map;
+    }
+
+    public void to_csv_overwrite(String path, int beginIndex, int endIndex) {
+        try {
+            File file = new File(path);
+            File parentDir = file.getParentFile();
+            if (!parentDir.exists()) {
+                parentDir.mkdirs();
+            }
+            if (!file.exists()) {
+                file.createNewFile();
+            }
+            StringBuilder sb = new StringBuilder();
+            for (Column column : columns) {
+                sb.append(column.heading + ",");
+            }
+            sb.setLength(sb.length()-1);
+            sb.append("\n");
+            
+            for (int i = beginIndex; i < endIndex; i++) {
+                
+                for (Column column : columns) {
+                    
+                    if (column.dataType.equals("[[I") || column.dataType.equals("int[][]")) {
+
+                        sb.append(("["));
+                        int[][] array = (int[][]) column.dataRows.get(i);
+                        
+                        for (int[] row : array) {
+                            sb.append("[");
+                            for (int val : row) {
+                                sb.append(val + " ");
+                            }
+                            sb.append("]");
+                        }
+                        sb.append("],");
+
+                    } else {
+                        sb.append(column.dataRows.get(i).toString() + ",");
+                    }
+                }
+                sb.setLength(sb.length()-1);
+                sb.append("\n");
+            }
+            BufferedWriter writer = new BufferedWriter(new FileWriter(path));
+            writer.write(sb.toString());
+            writer.close();
+
+        } catch (IOException e) {
+            System.err.println("Error writing to file: "  + e.getMessage());
+        }
+    }
+
+    public void to_csv_append(String path, int beginIndex, int endIndex) {
+        try {
+            File file = new File(path);
+            
+            if (!file.exists()) {
+                System.out.println("file created");
+                file.createNewFile();
+                to_csv_overwrite(path, beginIndex, endIndex);
+                return;
+            }
+            
+            BufferedReader reader = new BufferedReader(new FileReader(path));
+            String existingLine = reader.readLine();
+            
+            if (existingLine == null) {
+                reader.close();
+                to_csv_overwrite(path, beginIndex, endIndex);
+                return;
+            }
+            
+            String[] headings = existingLine.split(",");
+            if (columns.size() != headings.length) {
+                reader.close();
+                throw new IllegalArgumentException("DataFrames have different number of columns");
+            }
+    
+            for (int i = 0; i < columns.size(); i++) {
+                if (!columns.get(i).heading.equals(headings[i])) {
+                    reader.close();
+                    throw new IllegalArgumentException("DataFrames have different headings at column " + i);
+                }
+            }
+            reader.close();
+
+            GameStateDataFrame csvDataFrame = new GameStateDataFrame(path, new String[] { "String", "boolean", "boolean", "treemap", "TreeMap", "[[I", "String", "bool", "bool", "bool", "bool", "string"});
+
+            while (beginIndex < endIndex) {
+                int index = Collections.binarySearch(
+                    (List<String>) (List<?>) csvDataFrame.column("stateHashHex").dataRows, 
+                    this.column("stateHashHex").dataRows.get(beginIndex).toString(), 
+                    new HexStringComparator()
+                );
+
+                if (index < 0) {
+                    index = -(index + 1); // Get the insertion point
+                    csvDataFrame.addRow(index, this.row(beginIndex));
+                } else {
+                    csvDataFrame.updateTreeMap(index, this.row(beginIndex));
+                }
+                beginIndex++;
+            }
+
+            csvDataFrame.to_csv_overwrite(path);
+
+        } catch (IOException e) {
+            System.err.println("Error writing to file: " + path + " - " + e.getMessage());
+        }
+    }
+
+    public synchronized int[] getNextInterval(){
+        if (endIndex >= this.length() || this.length() == 0) {
+            return null;
+        } else {
+            beginIndex = endIndex;
+            String hash = this.column("stateHashHex").dataRows.get(beginIndex).toString().substring(0, 4);
+
+            while (++endIndex < this.length() && hash.equals(this.column("stateHashHex").dataRows.get(endIndex).toString().substring(0, 4))) {
+                //
+            }
+        }
+        return new int[] {beginIndex, endIndex};
+    }
+
+    public void clear(){
+        super.clear();
+        beginIndex = -1;
+        endIndex = 0;
+    }
+    
+    public void updateTreeMap(int index, GameState gameState){
+        CustomTreeMap movesMap = (CustomTreeMap) this.column("movesMap").dataRows.get(index);
+    
+        movesMap.merge(gameState.movesMap);
+        
+        CustomTreeMap promotionsMap = (CustomTreeMap) this.column("promotionsMap").dataRows.get(index);
+        
+        promotionsMap.merge(gameState.promotionsMap);
+        
+    }
+
+    public void updateTreeMap(int index, Row row){
+        CustomTreeMap movesMap = (CustomTreeMap) this.column("movesMap").dataRows.get(index);
+    
+        movesMap.merge((CustomTreeMap) row.column("movesMap"));
+        
+        CustomTreeMap promotionsMap = (CustomTreeMap) this.column("promotionsMap").dataRows.get(index);
+        
+        promotionsMap.merge((CustomTreeMap) row.column("promotionsMap"));
+        
+    }
+
+}
+
+class HexStringComparator implements Comparator<String> {
+    @Override
+    public int compare(String hex1, String hex2) {
+        if (hex1 == null && hex2 == null) {
+            return 0;
+        }
+        if (hex1 == null) {
+            return -1;
+        }
+        if (hex2 == null) {
+            return 1; 
+        }
+        return hex1.compareTo(hex2); 
+    }
+}
+
+class Row {
+
+    ArrayList<String> headings = new ArrayList<String>();
+    ArrayList<String> dataTypes = new ArrayList<String>();
+    ArrayList<Object> dataPoints = new ArrayList<Object>();
+    Row(){}
+    
+    Row(String[] headings, String[] dataTypes, Object[] dataPoints){
+        this.headings = new ArrayList<>(Arrays.asList(headings));
+        this.dataTypes = new ArrayList<>(Arrays.asList(dataTypes));
+        this.dataPoints = new ArrayList<>(Arrays.asList(dataPoints));
+    }
+
+    Row(DataFrame dataFrame, int index) {
+        for (Column column : dataFrame.columns) {
+            headings.add(column.heading);
+            dataTypes.add(column.dataType);
+            dataPoints.add(column.dataRows.get(index));
+        }
+    } 
+
+    Row(Object object) {
+        for (Field field : object.getClass().getFields()) {
+            headings.add(field.getName());
+            dataTypes.add(field.getType().getSimpleName());
+            try {
+                dataPoints.add(field.get(object));
+            } catch (IllegalArgumentException | IllegalAccessException e) {
+                e.printStackTrace();
+            }
+        }
+    }   
+
+    public Object column(String heading){
+        for (int i = 0; i < headings.size(); i++) {
+            if (headings.get(i).equals(heading)) {
+                return dataPoints.get(i);
+            }
+        }
+        throw new IllegalArgumentException("Column not found");
+    }
+    
+    @Override
+    public String toString() {
+        StringBuilder sb = new StringBuilder();
+        
+        for (int i = 0; i < dataPoints.size(); i++) {
+            if (dataTypes.get(i).equals("[[I") || dataTypes.get(i).equals("int[][]")) {
+                sb.append("[");
+                for (int[] row :(int[][]) dataPoints.get(i)) {
+                    sb.append("[");
+                    for (int cell : row) {
+                        sb.append(cell).append(' ');
+                    }
+                    sb.append("]");
+                }
+                sb.append("], ");
+            } else {
+                sb.append(dataPoints.get(i).toString()+ ", ");
+            }
+        }
+        return sb.toString();
+    }
+}
+
+class RowWithIndex {
+    final Row row;
+    final int index;
+
+    public RowWithIndex(Row row, int index) {
+        this.row = row;
+        this.index = index;
+    }
+}
+
